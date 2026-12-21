@@ -12,6 +12,11 @@ from quantamental.models import (
     SentimentResult,
 )
 from quantamental.news_engine import fetch_realtime_news
+from quantamental.optimizer_bridge import (
+    QuantamentalBLResult,
+    build_quantamental_views,
+    optimize_quantamental_bl,
+)
 from quantamental.rag_fundamental import analyze_fundamentals
 from quantamental.rag_sentiment import analyze_sentiment
 from quantamental.tab_ui import generate_quantamental_report, render_quantamental_tab
@@ -20,6 +25,9 @@ from quantamental.truth_table import TRUTH_TABLE_RULES, classify_quantamental_si
 __all__ = [
     "render_quantamental_tab",
     "generate_quantamental_report",
+    "optimize_quantamental_bl",
+    "build_quantamental_views",
+    "QuantamentalBLResult",
     "classify_quantamental_signal",
     "TRUTH_TABLE_RULES",
     "analyze_sentiment",

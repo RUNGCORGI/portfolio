@@ -10,9 +10,11 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from core.sizing import build_orders, summarize, to_csv
 from quantamental.financials_engine import fetch_financial_metrics
 from quantamental.models import QuantamentalReport, QuantamentalSignal
 from quantamental.news_engine import fetch_realtime_news
+from quantamental.optimizer_bridge import optimize_quantamental_bl
 from quantamental.rag_fundamental import analyze_fundamentals
 from quantamental.rag_sentiment import analyze_sentiment
 from quantamental.truth_table import classify_quantamental_signal
@@ -87,11 +89,14 @@ def generate_quantamental_report(md, sig_report=None, market: str | None = None)
     )
 
 
-def simulate_ab_testing(md, pf, report):
+def simulate_ab_testing(md, pf, report, max_weight: float = 0.55, tau: float = 0.05):
     """
     Mô phỏng thực nghiệm Đối chứng (A/B Testing):
-    - Danh mục A: Truyền thống (chưa lọc bẫy, dùng tỷ trọng hiện tại của người dùng).
-    - Danh mục B: Quantamental AI (tự động loại bỏ mã [1,0,0], [0,0,0], dồn vốn cho [1,1,1], [1,0,1]).
+    - Danh mục A (Truyền thống): Dùng tỷ trọng hiện tại của người dùng (chưa lọc bẫy / chưa có BL).
+    - Danh mục B (Quantamental Black-Litterman):
+        Chuyển điểm [T, S, F] -> Views (Q, Omega) & trần tỷ trọng Ma trận Chân lý
+        -> Pha trộn Bayes Black-Litterman trên nền hiệp phương sai Ledoit-Wolf
+        -> Tối ưu hóa tỷ trọng có ràng buộc rủi ro.
     """
     tickers = list(md.prices.columns)
     rets = md.returns.fillna(0.0)
@@ -101,21 +106,17 @@ def simulate_ab_testing(md, pf, report):
     else:
         w_trad = np.ones(len(tickers)) / len(tickers)
 
-    w_quant = w_trad.copy()
-    blacklisted = []
-    boosted = []
-    for i, t in enumerate(tickers):
-        sig = report.per_ticker.get(t)
-        if sig and sig.pattern_code in ["[1, 0, 0]", "[0, 0, 0]", "[0, 1, 0]"]:
-            w_quant[i] = 0.0
-            blacklisted.append(t)
-        elif sig and sig.pattern_code in ["[1, 1, 1]", "[1, 0, 1]"]:
-            boosted.append(t)
-
-    if w_quant.sum() > 0:
-        w_quant = w_quant / w_quant.sum()
-    else:
-        w_quant = w_trad.copy()
+    bl_res = optimize_quantamental_bl(
+        returns=rets,
+        report=report,
+        prior_weights=w_trad,
+        max_weight=max_weight,
+        tau=tau,
+    )
+    w_quant = bl_res.weights
+    blacklisted = bl_res.blacklisted
+    boosted = bl_res.boosted
+    capped = bl_res.capped
 
     r_trad = rets.dot(w_trad)
     r_quant = rets.dot(w_quant)
@@ -146,7 +147,9 @@ def simulate_ab_testing(md, pf, report):
         "w_quant": w_quant,
         "blacklisted": blacklisted,
         "boosted": boosted,
-        "tickers": tickers
+        "capped": capped,
+        "bl_result": bl_res,
+        "tickers": tickers,
     }
 
 
@@ -272,15 +275,49 @@ def render_quantamental_tab(md, pf, sig_report=None, cfg=None):
                     for f in sig.fundamental.criteria_failed[:2]:
                         st.markdown(f"- ⚠️ <small>{f}</small>", unsafe_allow_html=True)
 
-    # 5. Thực nghiệm Đối chứng Danh mục (A/B Testing: Traditional vs Quantamental Overlay)
+    # 5. Thực nghiệm Đối chứng & Tối ưu hóa Black-Litterman (Quantamental -> BL -> Sizing)
     st.divider()
-    st.markdown("#### ⚡ Thử Nghiệm Đối Chứng Danh Mục (A/B Testing)")
+    st.markdown("#### ⚡ Tối Ưu Hóa Quantamental Black-Litterman & Thực Nghiệm Đối Chứng")
     st.caption(
-        "So sánh hiệu quả giữa **Danh mục Truyền thống** (chỉ dùng PTKT như bài báo gốc, dễ dính bẫy Bull Trap) "
-        "và **Danh mục Quantamental AI** (tự động loại bỏ các mã [1,0,0], [0,0,0] và dồn vốn sang các mã chất lượng)."
+        "Chuyển hóa điểm đa trụ cột **[T, S, F]** thành **Quan điểm kỳ vọng (Investor Views)** và **Trần tỷ trọng**, "
+        "sau đó pha trộn Bayes qua mô hình **Black-Litterman + Ledoit-Wolf** để tái phân bổ danh mục và xuất phiếu lệnh."
     )
 
-    ab = simulate_ab_testing(md, pf, report)
+    default_max_w = int(round(float((cfg or {}).get("max_weight", 0.55)) * 100))
+    default_max_w = max(20, min(100, default_max_w))
+    default_lot_idx = 1 if market == "vn" else 0
+    default_cap = 500_000_000 if market == "vn" else 100_000
+
+    ctrl1, ctrl2, ctrl3 = st.columns(3)
+    with ctrl1:
+        bl_max_w = st.slider(
+            "Trần tỷ trọng tối đa 1 mã (%)",
+            min_value=20,
+            max_value=100,
+            value=default_max_w,
+            step=5,
+            key="q_bl_max_weight",
+        ) / 100.0
+    with ctrl2:
+        bl_tau = st.select_slider(
+            "Tham số τ (trọng số quan điểm AI)",
+            options=[0.02, 0.05, 0.10, 0.20],
+            value=0.05,
+            key="q_bl_tau",
+        )
+    with ctrl3:
+        lot_market = st.selectbox(
+            "Sàn khớp lệnh (Lô)",
+            options=["US", "HOSE"],
+            index=default_lot_idx,
+            key="q_bl_lot_market",
+        )
+
+    ab = simulate_ab_testing(md, pf, report, max_weight=bl_max_w, tau=bl_tau)
+    bl_res = ab["bl_result"]
+
+    if bl_res.all_blacklisted_fallback:
+        st.warning("⚠️ Toàn bộ các mã trong rổ đều đang ở trạng thái tiêu cực/Blacklist — tạm giữ nguyên tỷ trọng tham chiếu để tránh danh mục rỗng.")
 
     # Hiển thị metrics so sánh
     m1, m2, m3, m4 = st.columns(4)
@@ -291,7 +328,7 @@ def render_quantamental_tab(md, pf, sig_report=None, cfg=None):
     delta_vol = c_quant["volatility"] - c_trad["volatility"]
     delta_dd = c_quant["max_dd"] - c_trad["max_dd"]
 
-    m1.metric("Lợi nhuận Tích lũy (Quant vs Trad)", f"{c_quant['total_return']:.1f}%",
+    m1.metric("Lợi nhuận Tích lũy (Quant-BL)", f"{c_quant['total_return']:.1f}%",
               delta=f"{delta_ret:+.1f}% vs Truyền thống")
     m2.metric("Tỷ số Sharpe", f"{c_quant['sharpe']:.2f}",
               delta=f"{delta_sharpe:+.2f} vs Truyền thống")
@@ -300,38 +337,94 @@ def render_quantamental_tab(md, pf, sig_report=None, cfg=None):
     m4.metric("Sụt giảm tối đa (Max DD)", f"{c_quant['max_dd']:.1f}%",
               delta=f"{delta_dd:+.1f}%", delta_color="normal" if delta_dd >= 0 else "inverse")
 
-    # Vẽ biểu đồ Plotly so sánh tăng trưởng tài sản
-    fig_ab = go.Figure()
-    fig_ab.add_trace(go.Scatter(
-        x=ab["cum_quant"].index, y=ab["cum_quant"],
-        name="🟢 Danh mục Quantamental AI (Đã lọc bẫy)",
-        line=dict(color="#00CC96", width=2.5)
-    ))
-    fig_ab.add_trace(go.Scatter(
-        x=ab["cum_trad"].index, y=ab["cum_trad"],
-        name="🔴 Danh mục Truyền thống (Chưa lọc bẫy)",
-        line=dict(color="#EF553B", width=1.8, dash="dot")
-    ))
-    fig_ab.update_layout(
-        title="Tăng Trưởng Tài Sản: Danh mục Quantamental AI vs. Danh mục Truyền Thống (Growth of $1)",
-        xaxis_title="Thời gian",
-        yaxis_title="Giá trị Tích lũy ($1)",
-        legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01),
-        height=450
-    )
-    st.plotly_chart(fig_ab, use_container_width=True)
+    # Biểu đồ so sánh tăng trưởng tài sản & biểu đồ Black-Litterman Views
+    chart_left, chart_right = st.columns([1.3, 1.0])
+    with chart_left:
+        fig_ab = go.Figure()
+        fig_ab.add_trace(go.Scatter(
+            x=ab["cum_quant"].index, y=ab["cum_quant"],
+            name="🟢 Quantamental Black-Litterman",
+            line=dict(color="#00CC96", width=2.5)
+        ))
+        fig_ab.add_trace(go.Scatter(
+            x=ab["cum_trad"].index, y=ab["cum_trad"],
+            name="🔴 Truyền thống (Trước tối ưu AI)",
+            line=dict(color="#EF553B", width=1.8, dash="dot")
+        ))
+        fig_ab.update_layout(
+            title="Tăng Trưởng Tài Sản: Quantamental BL vs. Truyền Thống",
+            xaxis_title="Thời gian",
+            yaxis_title="Giá trị Tích lũy ($1)",
+            legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01),
+            height=420
+        )
+        st.plotly_chart(fig_ab, use_container_width=True)
 
-    # Bảng phân bổ tỷ trọng trước và sau
-    st.markdown("##### ⚖️ So Sánh Tỷ Trọng Phân Bổ Vốn")
-    w_df = pd.DataFrame({
-        "Mã CP": ab["tickers"],
-        "Tỷ trọng Truyền thống": [f"{w*100:.1f}%" for w in ab["w_trad"]],
-        "Tỷ trọng Quantamental AI": [f"{w*100:.1f}%" for w in ab["w_quant"]],
-        "Tác động Can thiệp": [
-            "🚨 Blacklist (Ép về 0%)" if t in ab["blacklisted"]
-            else ("⭐ Ưu tiên Tăng vốn" if t in ab["boosted"] else "Giữ nguyên")
-            for t in ab["tickers"]
-        ]
-    })
-    st.dataframe(w_df, use_container_width=True)
+    with chart_right:
+        fig_views = go.Figure()
+        fig_views.add_trace(go.Bar(
+            x=bl_res.tickers,
+            y=(bl_res.pi_mu * 100).round(2),
+            name="Cân bằng Thị trường Π (%)",
+            marker_color="#636EFA",
+        ))
+        fig_views.add_trace(go.Bar(
+            x=bl_res.tickers,
+            y=(bl_res.views_q * 100).round(2),
+            name="Quan điểm AI Q (%)",
+            marker_color="#FFA15A",
+        ))
+        fig_views.add_trace(go.Bar(
+            x=bl_res.tickers,
+            y=(bl_res.bl_mu * 100).round(2),
+            name="Hậu nghiệm BL μ_BL (%)",
+            marker_color="#00CC96",
+        ))
+        fig_views.update_layout(
+            barmode="group",
+            title="Pha Trộn Kỳ Vọng Black-Litterman (%/năm)",
+            yaxis_title="Lợi suất kỳ vọng (%/năm)",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            height=420,
+        )
+        st.plotly_chart(fig_views, use_container_width=True)
+
+    # Bảng phân bổ tỷ trọng Black-Litterman chi tiết
+    st.markdown("##### ⚖️ Bảng Phân Bổ Tỷ Trọng Black-Litterman & Ràng Buộc Ma Trận Chân Lý")
+    st.dataframe(bl_res.views_df, use_container_width=True)
+
+    # Phiếu lệnh thực thi tự động nối sang core/sizing.py
+    st.markdown("##### 🧾 Phiếu Lệnh Thực Thi Tự Động (từ Tỷ trọng Quantamental BL)")
+    cap_col, note_col = st.columns([1.0, 2.0])
+    with cap_col:
+        capital_input = st.number_input(
+            "Vốn giải ngân dự kiến" + (" (VNĐ)" if lot_market == "HOSE" else " (USD)"),
+            min_value=1_000,
+            value=default_cap,
+            step=10_000 if lot_market == "US" else 50_000_000,
+            key="q_bl_capital",
+        )
+    latest_prices = md.prices.ffill().iloc[-1].reindex(ab["tickers"])
+    orders_df = build_orders(
+        prices=latest_prices,
+        weights=ab["w_quant"],
+        capital=float(capital_input),
+        market=lot_market,
+        fee_bps=float((cfg or {}).get("cost_bps", 10.0)),
+    )
+    order_summary = summarize(orders_df, float(capital_input))
+    with note_col:
+        sc1, sc2, sc3 = st.columns(3)
+        sc1.metric("Đã giải ngân", f"{order_summary['invested']:,.0f}")
+        sc2.metric("Tiền mặt còn dư", f"{order_summary['cash_left']:,.0f}",
+                   delta=f"{order_summary['cash_pct']:.1f}% vốn")
+        sc3.metric("Sai lệch làm tròn max", f"{order_summary['max_drift_pct']:.2f}%")
+
+    st.dataframe(orders_df.round(2), use_container_width=True)
+    st.download_button(
+        label="⬇️ Tải Phiếu Lệnh Quantamental BL (.csv)",
+        data=to_csv(orders_df),
+        file_name=f"quantamental_bl_orders_{lot_market.lower()}.csv",
+        mime="text/csv",
+    )
 

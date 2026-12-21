@@ -741,20 +741,34 @@ def quantamental_analysis(tickers: Sequence[str], start: str, market: str = "us"
                 "values": [t_val, s_val, f_val],
             })
 
+        bl_res = ab.get("bl_result")
         allocations_table = []
         for i, t in enumerate(ab["tickers"]):
             w_t = float(ab["w_trad"][i])
             w_q = float(ab["w_quant"][i])
-            action = (
-                "🚨 Blacklist (Ép về 0%)" if t in ab["blacklisted"]
-                else ("⭐ Ưu tiên Tăng vốn" if t in ab["boosted"] else "Giữ nguyên")
-            )
-            allocations_table.append({
+            if t in ab["blacklisted"]:
+                action = "🚨 Blacklist (Ép về 0%)"
+            elif t in ab["boosted"]:
+                action = "⭐ Ưu tiên Tăng vốn BL"
+            elif t in ab.get("capped", []):
+                action = "⚠️ Giới hạn Trần (Capped)"
+            else:
+                action = "Giữ nguyên"
+            row_item = {
                 "ticker": t,
                 "trad_weight": round(w_t * 100, 1),
                 "quant_weight": round(w_q * 100, 1),
                 "action": action,
-            })
+            }
+            if bl_res is not None:
+                row_item.update({
+                    "pi_pct": round(float(bl_res.pi_mu[t]) * 100, 2),
+                    "view_q_pct": round(float(bl_res.views_q[t]) * 100, 2),
+                    "bl_mu_pct": round(float(bl_res.bl_mu[t]) * 100, 2),
+                    "max_cap_pct": round(float(bl_res.max_caps[t]) * 100, 1),
+                    "confidence_pct": round(float(bl_res.confidences[t]) * 100, 0),
+                })
+            allocations_table.append(row_item)
 
         return {
             "tickers": list(tickers),
