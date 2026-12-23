@@ -102,7 +102,17 @@ def sidebar():
     st.sidebar.divider()
 
     if app_section == "🔬 Các Module Nâng Cao":
-        return {"app_section": app_section}
+        # Một ô nhập mã dùng chung cho cả Quant Lab, X-Ray và Quantamental AI.
+        st.sidebar.subheader("Danh mục mã (dùng chung)")
+        raw = st.sidebar.text_input(
+            "Mã cổ phiếu", "AAPL, MSFT, NVDA, JNJ, XOM, KO", key="adv_tickers",
+            help="Gõ một lần, cả ba tab Quant Lab, X-Ray và Quantamental AI đổi theo. "
+                 "Cách nhau bằng dấu phẩy.",
+        )
+        start = st.sidebar.date_input("Từ ngày", pd.Timestamp("2018-01-01"), key="adv_start")
+        tickers = list(dict.fromkeys(t.strip().upper() for t in raw.split(",") if t.strip()))
+        st.sidebar.divider()
+        return {"app_section": app_section, "tickers": tickers, "start": start}
 
     if app_section == "🇻🇳 Giám sát (Monitor)":
         return {"app_section": app_section}
@@ -197,11 +207,15 @@ def main():
     if cfg.get("app_section") == "🔬 Các Module Nâng Cao":
         st.title("🔬 Các Module Nâng Cao")
         tabs_advanced = st.tabs(["Quant Lab", "X-Ray", "🧠 Quantamental AI"])
-        with tabs_advanced[0]: tab_lab.render()
-        with tabs_advanced[1]: tab_xray.render()
+        tk, start = cfg["tickers"], cfg["start"]
+        if not tk:
+            st.warning("Hãy nhập ít nhất một mã cổ phiếu ở thanh bên trái.")
+            return
+        with tabs_advanced[0]: tab_lab.render(tickers=tk, start=start)
+        with tabs_advanced[1]: tab_xray.render(tickers=tk, start=start)
         with tabs_advanced[2]:
             if tab_quantamental is not None:
-                tab_quantamental.render()
+                tab_quantamental.render(tickers=tk, start=start)
             else:
                 st.info("Chưa nạp được module Quantamental AI.")
         return

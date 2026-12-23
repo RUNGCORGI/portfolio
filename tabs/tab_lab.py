@@ -71,8 +71,14 @@ def _pct(x: float) -> str:
 
 
 
-def render(prices: pd.DataFrame | None = None) -> None:
-    """Vẽ toàn bộ tab Quant Lab."""
+def render(prices: pd.DataFrame | None = None, tickers: list[str] | None = None,
+           start=None) -> None:
+    """Vẽ toàn bộ tab Quant Lab.
+
+    ``tickers``/``start``: danh mục dùng chung do ``app.py`` truyền vào. Khi có,
+    tab không hiện ô nhập mã riêng trên thanh bên.
+    """
+    shared = tickers is not None
     st.header("Quant Lab — kiểm định, phân bổ nâng cao và kịch bản")
     st.caption(
         "Khu vực này bổ sung những phần mà một backtest cơ bản còn thiếu: "
@@ -83,8 +89,9 @@ def render(prices: pd.DataFrame | None = None) -> None:
 
     with st.sidebar:
         st.markdown("### Quant Lab")
-        raw = st.text_input("Danh mục mã", DEFAULT_TICKERS, key="lab_tickers")
-        start = st.date_input("Từ ngày", pd.Timestamp("2018-01-01"), key="lab_start")
+        if not shared:
+            raw = st.text_input("Danh mục mã", DEFAULT_TICKERS, key="lab_tickers")
+            start = st.date_input("Từ ngày", pd.Timestamp("2018-01-01"), key="lab_start")
         robust = st.checkbox(
             "Dùng ước lượng co ngót", True,
             help="Ledoit–Wolf cho hiệp phương sai và James–Stein cho kỳ vọng lợi suất.",
@@ -97,7 +104,10 @@ def render(prices: pd.DataFrame | None = None) -> None:
         )
 
 
-    tickers = tuple(t.strip().upper() for t in raw.split(",") if t.strip())
+    if shared:
+        tickers = tuple(tickers)
+    else:
+        tickers = tuple(t.strip().upper() for t in raw.split(",") if t.strip())
     if len(tickers) < 2:
         st.warning("Cần ít nhất 2 mã để phân tích danh mục.")
         return

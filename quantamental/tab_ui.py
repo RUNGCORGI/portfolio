@@ -275,6 +275,10 @@ def render_quantamental_tab(md, pf, sig_report=None, cfg=None):
                     for f in sig.fundamental.criteria_failed[:2]:
                         st.markdown(f"- ⚠️ <small>{f}</small>", unsafe_allow_html=True)
 
+    # 4b. Nhận định bằng văn bản do Claude viết
+    st.divider()
+    render_llm_section(md, report, pf)
+
     # 5. Thực nghiệm Đối chứng & Tối ưu hóa Black-Litterman (Quantamental -> BL -> Sizing)
     st.divider()
     st.markdown("#### ⚡ Tối Ưu Hóa Quantamental Black-Litterman & Thực Nghiệm Đối Chứng")
@@ -428,3 +432,257 @@ def render_quantamental_tab(md, pf, sig_report=None, cfg=None):
         mime="text/csv",
     )
 
+
+
+# ---------------------------------------------------------------------------
+# Nhận định AI (Claude)
+# ---------------------------------------------------------------------------
+def _secrets_or_empty():
+    try:
+        return st.secrets
+    except Exception:
+        return {}
+
+
+def render_llm_section(md, report: QuantamentalReport, pf=None) -> None:
+    """Nhờ Claude đọc chỉ số BCTC và tin tức đã thu thập, rồi viết nhận định từng mã."""
+    from quantamental import llm_analyst
+
+    st.markdown("#### ✍️ Nhận Định AI Bằng Văn Bản (Claude / GPT)")
+    st.caption(
+        "AI (Claude hoặc GPT) đọc **chỉ số báo cáo tài chính**, **các bài báo đã thu thập** và **diễn biến giá** "
+        "của từng mã ở trên, rồi viết bản nhận định tiếng Việt gồm tóm tắt tin tức, sức khỏe tài chính, "
+        "nhận định chung và rủi ro. AI chỉ được dùng dữ kiện hệ thống cung cấp. "
+        "Bản đã viết được lưu lại và dùng lại trong cùng ngày dữ liệu, mở lại trang không tốn phí."
+    )
+
+    modes = [
+        "Claude Pro (sao chép – dán, không tốn thêm phí)",
+        "Khóa API OpenAI (GPT, tự động)",
+        "Khóa API Claude (tự động)",
+    ]
+    mode = st.radio(
+        "Cách dùng AI", modes, horizontal=True, key="llm_mode",
+        help="Gói Claude Pro trên claude.ai không có API, nên phải dán câu lệnh vào claude.ai "
+             "rồi dán câu trả lời về đây. Với khóa API (OpenAI hoặc Claude), ứng dụng tự gọi mô hình "
+             "và trừ tiền vào tài khoản API tương ứng.",
+    )
+    pro = mode == modes[0]
+    provider = "openai" if mode == modes[1] else "claude"
+
+    api_key, ready, model = None, False, None
+    if not pro and provider == "openai":
+        api_key, default_model = llm_analyst.resolve_openai(
+            st.session_state.get("llm_openai_key", ""), _secrets_or_empty())
+        ready = bool(api_key)
+        with st.expander(
+            "Khóa API OpenAI · " + ("đã sẵn sàng" if ready else "chưa có, bấm để nhập"),
+            expanded=not ready,
+        ):
+            st.text_input(
+                "Khóa API OpenAI", type="password", key="llm_openai_key", placeholder="sk-proj-...",
+                help="Chỉ giữ trong phiên làm việc này, không ghi ra đĩa. Muốn lưu lâu dài, "
+                     "điền api_key trong mục [openai] của .streamlit/secrets.toml.",
+            )
+            model = st.text_input(
+                "Mô hình", value=default_model, key="llm_openai_model",
+                help="Tên mô hình OpenAI. Mô hình 'mini' rẻ hơn nhiều; xem giá trên trang OpenAI.",
+            ).strip() or default_model
+            st.caption("Tiền trừ vào tín dụng tài khoản OpenAI của bạn. "
+                       "Nên đặt giới hạn chi tiêu trên trang quản lý OpenAI.")
+    elif not pro:
+        session_key = st.session_state.get("llm_api_key", "")
+        api_key = llm_analyst.resolve_api_key(session_key, _secrets_or_empty())
+        ready = llm_analyst.has_credentials(api_key)
+        with st.expander(
+            "Khóa API Claude · " + ("đã sẵn sàng" if ready else "chưa có, bấm để nhập"),
+            expanded=not ready,
+        ):
+            st.text_input(
+                "Khóa API Anthropic",
+                type="password",
+                key="llm_api_key",
+                placeholder="sk-ant-...",
+                help="Chỉ giữ trong phiên làm việc này, không ghi ra đĩa. Muốn lưu lâu dài, "
+                     "thêm mục [anthropic] api_key = \"...\" vào .streamlit/secrets.toml.",
+            )
+            st.caption(
+                "Tạo khóa tại platform.claude.com › API Keys (khác với tài khoản claude.ai). "
+                f"Mỗi bản nhận định tốn khoảng vài cent (mô hình {llm_analyst.MODEL})."
+            )
+
+    tickers = list(report.per_ticker.keys())
+    if not tickers:
+        st.info("Chưa có mã nào được chấm điểm.")
+        return
+
+    notes: dict = st.session_state.setdefault("llm_notes", {})
+    as_of = None
+    try:
+        as_of = pd.Timestamp(md.prices.index[-1]).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+
+    def _snapshot(tk):
+        try:
+            return llm_analyst.price_snapshot(md.prices[tk])
+        except Exception:
+            return {}
+
+    run = False
+    if pro:
+        chosen = st.multiselect("Chọn mã cần viết nhận định", tickers,
+                                default=tickers[:1], key="llm_tickers")
+        st.markdown(
+            "**Ba bước cho mỗi mã:** ① bấm biểu tượng sao chép ở góc phải khung câu lệnh "
+            "→ ② mở claude.ai, dán vào một cuộc trò chuyện mới và gửi "
+            "→ ③ sao chép câu trả lời của Claude, dán vào ô bên dưới rồi bấm **Lưu nhận định**."
+        )
+        st.link_button("Mở claude.ai trong tab mới", "https://claude.ai/new")
+        for tk in chosen:
+            sig = report.per_ticker[tk]
+            facts = llm_analyst.build_facts(sig, _snapshot(tk), as_of=as_of)
+            has_note = tk in notes and notes[tk].ok
+            with st.expander(f"Câu lệnh cho **{tk}**" + (" · đã có nhận định" if has_note else ""),
+                             expanded=not has_note):
+                st.code(llm_analyst.build_chat_prompt(facts), language=None, height=220)
+                pasted = st.text_area(f"Dán câu trả lời của Claude cho {tk}", key=f"llm_paste_{tk}",
+                                      height=180, placeholder="**Tóm tắt tin tức** ...")
+                if st.button(f"💾 Lưu nhận định {tk}", key=f"llm_save_{tk}"):
+                    notes[tk] = llm_analyst.save_manual_note(sig, pasted, _snapshot(tk), as_of=as_of)
+    else:
+        c1, c2 = st.columns([3, 1])
+        with c1:
+            chosen = st.multiselect("Chọn mã cần viết nhận định", tickers,
+                                    default=tickers[:1], key="llm_tickers")
+        with c2:
+            force = st.checkbox("Viết lại dù đã có", value=False, key="llm_force",
+                                help="Bỏ qua bản đã lưu và gọi mô hình viết bản mới.")
+            run = st.button("✍️ Viết nhận định", type="primary", key="llm_run",
+                            disabled=not (ready and chosen), use_container_width=True)
+        if run:
+            who = "GPT" if provider == "openai" else "Claude"
+            bar = st.progress(0.0, text=f"Đang gửi dữ kiện cho {who}...")
+            for i, tk in enumerate(chosen, 1):
+                bar.progress((i - 1) / len(chosen), text=f"{who} đang viết nhận định cho {tk}...")
+                notes[tk] = llm_analyst.write_note(
+                    report.per_ticker[tk], _snapshot(tk), api_key=api_key, force=force, as_of=as_of,
+                    provider=provider, model=model,
+                )
+            bar.empty()
+
+    if not run:
+        # Hiện các bản đã lưu (nếu dữ kiện chưa đổi) mà không gọi API.
+        for tk in chosen:
+            if tk not in notes:
+                facts = llm_analyst.build_facts(report.per_ticker[tk], _snapshot(tk), as_of=as_of)
+                hit = llm_analyst.cached_note(tk, llm_analyst.fingerprint(facts), day=as_of)
+                if hit is not None:
+                    notes[tk] = hit
+
+    shown = [tk for tk in chosen if tk in notes]
+    if not shown and ready:
+        st.caption("Chọn mã rồi bấm **Viết nhận định**.")
+    if shown:
+        st.markdown("##### Bản nhận định")
+
+    for tk in shown:
+        note = notes[tk]
+        sig = report.per_ticker[tk]
+        with st.expander(f"**{tk}** · {sig.pattern_code} {sig.pattern_name}", expanded=True):
+            if not note.ok:
+                st.error(note.error)
+                continue
+            st.markdown(_tidy_markdown(note.text))
+            meta = f"Viết lúc {note.created} bởi {note.model}"
+            if note.input_tokens or note.output_tokens:
+                meta += f" · {note.input_tokens:,} token vào, {note.output_tokens:,} token ra"
+                cost = llm_analyst.estimate_cost_usd(note)
+                if cost is not None:
+                    meta += f" · khoảng ${cost:.3f}"
+            if note.cached:
+                meta += " · lấy từ bản đã lưu"
+            st.caption(meta + ". Nội dung do AI viết từ dữ kiện tự động thu thập, "
+                              "không phải khuyến nghị đầu tư.")
+            with st.popover("Xem dữ kiện đã gửi cho AI"):
+                st.code(llm_analyst.build_facts(sig, _snapshot(tk), as_of=as_of), language=None)
+
+    _render_llm_chat(md, report, pf, as_of, pro, provider, api_key, model, ready)
+
+
+def _tidy_markdown(text: str) -> str:
+    """Tách dòng tiêu đề in đậm khỏi đoạn văn ngay dưới (mô hình đôi khi chỉ xuống một dòng)."""
+    import re
+
+    return re.sub(r"(?m)^(\*\*[^*\n]+\*\*)[ \t]*\n(?!\n)", r"\1\n\n", text)
+
+
+EXAMPLE_QUESTIONS = [
+    "Mã nào đang rủi ro nhất trong danh mục của tôi? Vì sao?",
+    "Có nên giảm tỷ trọng mã nào không? Giải thích bằng dữ liệu.",
+    "Sharpe và Beta của danh mục tôi nói lên điều gì?",
+]
+
+
+def _render_llm_chat(md, report, pf, as_of, pro, provider, api_key, model, ready) -> None:
+    """Khung hỏi đáp tự do: câu hỏi của người dùng + dữ liệu ứng dụng gửi kèm."""
+    from quantamental import llm_analyst
+
+    st.divider()
+    st.markdown("#### 💬 Hỏi AI Theo Ý Bạn")
+    st.caption(
+        "Gõ câu hỏi bất kỳ. Mỗi lần hỏi, ứng dụng gửi kèm **tỷ trọng và chỉ số của danh mục** cùng "
+        "**dữ kiện của tất cả các mã** (giá, BCTC, tin tức, trạng thái [T, S, F]). AI chỉ biết đúng "
+        "phần dữ liệu này, không tự nhìn thấy các tab khác của ứng dụng."
+    )
+    context = llm_analyst.build_portfolio_context(report, md, pf, as_of=as_of)
+    with st.popover("Xem dữ liệu AI được đọc"):
+        st.code(context, language=None)
+
+    if pro:
+        st.info("Chế độ Claude Pro không tự gửi câu hỏi được. Sao chép khối dưới đây, dán vào "
+                "claude.ai, rồi gõ câu hỏi của bạn vào cuối và gửi.")
+        st.code(llm_analyst.CHAT_SYSTEM_PROMPT + "\n\n--- DỮ LIỆU ỨNG DỤNG ---\n\n" + context
+                + "\n\n--- CÂU HỎI CỦA TÔI ---\n", language=None, height=200)
+        return
+    if not ready:
+        st.caption("Nhập khóa API ở mục trên để bắt đầu hỏi.")
+        return
+
+    chat: list = st.session_state.setdefault("llm_chat", [])
+    question = None
+    if not chat:
+        cols = st.columns(len(EXAMPLE_QUESTIONS))
+        for i, (col, text) in enumerate(zip(cols, EXAMPLE_QUESTIONS)):
+            if col.button(text, key=f"llm_example_{i}", use_container_width=True):
+                question = text
+
+    for m in chat:
+        with st.chat_message(m["role"]):
+            st.markdown(_tidy_markdown(m["content"]))
+            if m.get("meta"):
+                st.caption(m["meta"])
+
+    typed = st.chat_input("Hỏi bất cứ điều gì về danh mục hoặc từng mã...", key="llm_chat_input")
+    question = typed or question
+    if question:
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            with st.spinner("AI đang đọc dữ liệu và trả lời..."):
+                rep = llm_analyst.ask(question, context, history=chat[-10:], provider=provider,
+                                      api_key=api_key, model=model)
+            meta = ""
+            if rep.ok:
+                st.markdown(_tidy_markdown(rep.text))
+                meta = f"{rep.model} · {rep.input_tokens:,} token vào, {rep.output_tokens:,} token ra"
+                st.caption(meta)
+            else:
+                st.error(rep.error)
+        if rep.ok:  # câu lỗi không lưu vào lịch sử, để hỏi lại được
+            chat.append({"role": "user", "content": question})
+            chat.append({"role": "assistant", "content": rep.text, "meta": meta})
+
+    if chat and st.button("🗑️ Xóa cuộc trò chuyện", key="llm_chat_clear"):
+        chat.clear()
+        st.rerun()

@@ -21,7 +21,7 @@ try:
 except Exception:  # pragma: no cover
     HAS_PLOTLY = False
 
-from core import alerts, alloc_lab, hmm_regime, journal
+from core import alerts, alloc_lab, email_alerts, hmm_regime, journal
 from core import upgrade_api as api
 from core import vn_market as vn
 
@@ -136,6 +136,8 @@ def _alerts(rets, bench, cols, market) -> None:
                 st.markdown(f"{icon} **{a.severity.value} · {a.title}**")
                 st.write(a.message)
 
+    risk_table = _asset_risk(rets, w, bench, dd, vol, beta, conc, var)
+
     st.markdown("#### Gửi thông báo")
     c1, c2 = st.columns([3, 1])
     url = c1.text_input(
@@ -157,6 +159,8 @@ def _alerts(rets, bench, cols, market) -> None:
             st.success("Đã gửi thành công.") if res.get("sent") else st.warning(
                 f"Chưa gửi được: {res.get('reason', res)}"
             )
+    _email_panel(fired, f"Danh mục {method} ({market})", risk_table, preview)
+
     if c2.button("Ghi vào nhật ký", disabled=not fired, key="mn_log"):
         n = alerts.log_alerts(fired, f"{method} ({market})")
         st.success(f"Đã lưu {n} cảnh báo vào nhật ký.")
@@ -169,6 +173,167 @@ def _alerts(rets, bench, cols, market) -> None:
             st.dataframe(hist, use_container_width=True, hide_index=True)
             if st.button("Xoá lịch sử", key="mn_clear"):
                 st.warning(f"Đã xoá {alerts.clear_history()} bản ghi.")
+
+
+def _smtp_config():
+    """Cấu hình SMTP từ .streamlit/secrets.toml (mục [email]) hoặc biến môi trường."""
+    try:
+        secrets = st.secrets
+        secrets.get("email")          # chạm vào để phát hiện thiếu file secrets
+    except Exception:
+        secrets = None
+    return email_alerts.load_smtp_config(secrets, account=email_alerts.load_account())
+
+
+def _email_panel(fired, portfolio: str, risk_table, preview: bool) -> None:
+    """Gửi cảnh báo qua email; dùng chung công tắc "Chỉ xem trước" với webhook."""
+    cfg = _smtp_config()
+    saved = email_alerts.load_settings()
+    c1, c2 = st.columns([3, 1])
+    raw = c1.text_input(
+        "Gửi tới email", saved.get("recipients", ""),
+        placeholder="ban@gmail.com, dong.nghiep@gmail.com",
+        key="mn_mail_to", help="Một hoặc nhiều địa chỉ, cách nhau bằng dấu phẩy. "
+                               "Địa chỉ được ghi nhớ cho lần mở sau.",
+    )
+    with c2:
+        st.write("")
+        st.write("")
+        clicked = st.button("Gửi qua email", disabled=not fired, key="mn_mail_send")
+    auto = st.toggle(
+        "Tự động gửi khi có cảnh báo", bool(saved.get("auto_send", False)), key="mn_mail_auto",
+        help="Mỗi khi trang này phát hiện cảnh báo, thư được gửi thật (không qua chế độ "
+             "xem trước). Cùng một bộ cảnh báo chỉ gửi lại sau 24 giờ.",
+    )
+    # Ghi nhớ địa chỉ và lựa chọn tự động gửi (data/email_settings.json, không lên GitHub).
+    if raw != saved.get("recipients", "") or auto != bool(saved.get("auto_send", False)):
+        saved.update(recipients=raw, auto_send=auto)
+        email_alerts.save_settings(saved)
+
+    good, bad = email_alerts.parse_recipients(raw)
+    cfg = _account_panel(cfg, good)
+
+    if auto and not clicked:
+        if cfg is None:
+            st.warning("Tự động gửi đang bật nhưng chưa có tài khoản gửi: mở mục "
+                       "**Tài khoản gửi mail** ở trên để nhập.")
+        elif not good:
+            st.warning("Tự động gửi đang bật nhưng chưa có địa chỉ nhận hợp lệ.")
+        elif not fired:
+            st.caption("Tự động gửi đang bật · Hiện không có cảnh báo nào cần gửi.")
+        else:
+            res = email_alerts.auto_send(fired, good, cfg, portfolio, risk_table)
+            if res["sent"]:
+                st.success(f"Đã tự động gửi tới {', '.join(good)} ({res['reason'].lower()}).")
+            elif res["skipped"]:
+                st.caption(f"Tự động gửi đang bật · {res['reason']}.")
+            else:
+                st.warning(f"Tự động gửi thất bại: {res['reason']}")
+    if not clicked:
+        return
+
+    if bad:
+        st.warning("Bỏ qua địa chỉ không hợp lệ: " + ", ".join(bad))
+    if preview:
+        st.code(email_alerts.preview_email(
+            fired, good, portfolio, risk_table,
+            sender=cfg.from_addr if cfg else "(chưa cấu hình)"), language="text")
+        st.caption("Chế độ xem trước: thư chưa được gửi đi. Tắt \"Chỉ xem trước\" để gửi thật.")
+        return
+    with st.spinner("Đang gửi mail..."):
+        res = email_alerts.send_email(fired, good, cfg, portfolio, risk_table)
+    if res.get("sent"):
+        st.success(f"Đã gửi tới {', '.join(res['recipients'])}.")
+    else:
+        st.warning(f"Chưa gửi được: {res.get('reason', res)}")
+
+
+def _account_panel(cfg, recipients: list[str]):
+    """Nhập tài khoản gửi ngay trên trang (một lần), thay cho việc sửa file cấu hình."""
+    acc = email_alerts.load_account()
+    title = (f"Tài khoản gửi mail · đang dùng {cfg.from_addr}" if cfg
+             else "Tài khoản gửi mail · chưa có, bấm để nhập (chỉ cần làm một lần)")
+    msg = st.session_state.pop("mn_acc_msg", None)
+    if msg:
+        st.success(msg)
+    with st.expander(title, expanded=cfg is None):
+        st.caption(
+            "Thư cảnh báo được gửi đi **từ** hộp thư này tới các địa chỉ ở ô "
+            "\"Gửi tới email\". Với Gmail, dùng **mật khẩu ứng dụng** 16 ký tự "
+            "(tạo tại myaccount.google.com/apppasswords sau khi bật Xác minh 2 bước), "
+            "không dùng mật khẩu đăng nhập. Thông tin chỉ lưu trên máy này."
+        )
+        c1, c2 = st.columns(2)
+        user = c1.text_input("Gmail dùng để gửi", acc.get("user", ""),
+                             placeholder="ban@gmail.com", key="mn_acc_user")
+        pw = c2.text_input("Mật khẩu ứng dụng", "", type="password",
+                           placeholder="đã lưu" if acc.get("password") else "xxxx xxxx xxxx xxxx",
+                           key="mn_acc_pw",
+                           help="Để trống nếu chỉ muốn giữ mật khẩu đã lưu.")
+        b1, b2, b3 = st.columns(3)
+        if b1.button("Lưu tài khoản", type="primary", key="mn_acc_save"):
+            ok_user = bool(email_alerts.parse_recipients(user)[0])
+            new_pw = pw or acc.get("password", "")
+            if not ok_user:
+                st.warning("Địa chỉ Gmail gửi chưa hợp lệ.")
+            elif len(new_pw.replace(" ", "")) < 8:
+                st.warning("Hãy dán mật khẩu ứng dụng (16 ký tự).")
+            else:
+                email_alerts.save_account(user, new_pw)
+                st.session_state["mn_acc_msg"] = f"Đã lưu. Thư sẽ được gửi từ {user.strip()}."
+                st.rerun()
+        if b2.button("Gửi thư thử", disabled=cfg is None, key="mn_acc_test",
+                     help="Gửi một thư ngắn tới các địa chỉ ở ô \"Gửi tới email\"."):
+            with st.spinner("Đang gửi thư thử..."):
+                res = email_alerts.send_test_email(recipients, cfg)
+            if res.get("sent"):
+                st.success(f"Đã gửi thư thử tới {', '.join(recipients)}. Kiểm tra hộp thư "
+                           "(cả mục Thư rác).")
+            else:
+                st.warning(f"Chưa gửi được: {res.get('reason')}")
+        if b3.button("Xoá tài khoản đã lưu", disabled=not acc, key="mn_acc_clear"):
+            email_alerts.clear_account()
+            st.session_state["mn_acc_msg"] = "Đã xoá tài khoản gửi khỏi máy này."
+            st.rerun()
+    return cfg
+
+
+def _asset_risk(rets, w, bench, dd, vol, beta, conc, var) -> pd.DataFrame:
+    """Bảng rủi ro từng mã: chỉ ra mã nào đang gây ra cảnh báo của danh mục."""
+    st.markdown("#### Mã nào gây rủi ro")
+    st.caption(
+        "Cùng các ngưỡng ở trên, nhưng đo cho từng mã trong 1 năm gần nhất. "
+        "Ô tô đỏ là chỉ số vượt ngưỡng. **Góp vào rủi ro** là phần biến động của "
+        "cả danh mục do mã đó gây ra; tổng các mã bằng 100%."
+    )
+    table, flags = alerts.asset_risk_table(
+        rets, w, bench, dd_limit=dd, vol_limit=vol, beta_limit=beta,
+        concentration_limit=conc, var_limit=var,
+    )
+    hit = "background-color: rgba(239, 85, 59, 0.18); font-weight: 600"
+    styled = (
+        table.style
+        .apply(lambda _: flags.replace({True: hit, False: ""}), axis=None)
+        .format({
+            "Tỷ trọng": "{:.1%}", "Góp vào rủi ro": "{:.1%}",
+            "Sụt giảm tối đa (1 năm)": "{:.1%}", "Biến động 20 phiên": "{:.1%}",
+            "Beta": "{:.2f}", "VaR 95%": "{:.2%}",
+        }, na_rep="—")
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
+    risky = table[table["Vượt ngưỡng"] != "—"]
+    if risky.empty:
+        st.caption("Không mã nào vượt ngưỡng.")
+    else:
+        top = table.iloc[0]
+        st.info(
+            f"**{len(risky)}/{len(table)} mã** có chỉ số vượt ngưỡng: "
+            + "; ".join(f"**{r['Mã']}** ({r['Vượt ngưỡng']})" for _, r in risky.iterrows())
+            + f". Mã góp nhiều rủi ro nhất cho danh mục là **{top['Mã']}** "
+            f"({top['Góp vào rủi ro']:.0%})."
+        )
+    return table
 
 
 # --------------------------------------------------------------------------

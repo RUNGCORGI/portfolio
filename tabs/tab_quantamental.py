@@ -39,7 +39,8 @@ def _load_standalone_data(tickers: tuple[str, ...], start_str: str, market: str)
             return load_market_data(list(tickers), start_str, use_sample=True)
 
 
-def render(md: MarketData | None = None, pf=None, sig_report=None, cfg: dict | None = None) -> None:
+def render(md: MarketData | None = None, pf=None, sig_report=None, cfg: dict | None = None,
+           tickers: list[str] | None = None, start=None) -> None:
     """
     Render giao diện Tab Quantamental AI.
     Hỗ trợ cả chế độ tích hợp (nhận md, pf từ app chính) lẫn chế độ standalone (tự load dữ liệu).
@@ -63,11 +64,16 @@ def render(md: MarketData | None = None, pf=None, sig_report=None, cfg: dict | N
         st.markdown("### Thiết lập Quantamental AI")
         market_choice = st.radio("Thị trường", ["Mỹ (US)", "Việt Nam (VN)"], index=0, key="q_market_choice")
         market_code = "vn" if "Việt Nam" in market_choice else "us"
-        default_tickers = "VCB, FPT, HPG" if market_code == "vn" else "AAPL, MSFT, NVDA"
-        raw_tickers = st.text_input("Danh sách mã cổ phiếu", default_tickers, key="q_tickers_input")
-        start_date = st.date_input("Ngày bắt đầu dữ liệu", pd.Timestamp("2023-01-01"), key="q_start_date")
+        if tickers is None:
+            default_tickers = "VCB, FPT, HPG" if market_code == "vn" else "AAPL, MSFT, NVDA"
+            raw_tickers = st.text_input("Danh sách mã cổ phiếu", default_tickers, key="q_tickers_input")
+            start_date = st.date_input("Ngày bắt đầu dữ liệu", pd.Timestamp("2023-01-01"), key="q_start_date")
 
-    tickers = [t.strip().upper() for t in raw_tickers.split(",") if t.strip()]
+    if tickers is not None:
+        tickers = list(tickers)
+        start_date = start if start is not None else pd.Timestamp("2023-01-01")
+    else:
+        tickers = [t.strip().upper() for t in raw_tickers.split(",") if t.strip()]
     if not tickers:
         st.warning("Vui lòng nhập ít nhất một mã cổ phiếu.")
         return

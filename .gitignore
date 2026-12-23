@@ -86,3 +86,10 @@ desktop.ini
 # 11. Jupyter Notebook Checkpoints
 .ipynb_checkpoints/
 
+
+# Địa chỉ email nhận cảnh báo (thông tin cá nhân)
+data/email_settings.json
+data/email_account.json
+
+# Bản nhận định AI đã lưu (tạo lại được, có thể tốn phí API)
+data/llm_notes.json

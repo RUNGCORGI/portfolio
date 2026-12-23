@@ -69,15 +69,20 @@ class AlertRule:
 
     def evaluate(self, context: dict) -> Alert | None:
         try:
-            triggered, value = self.check(context)
+            result = self.check(context)
         except Exception:
             return None
+        # Luật có thể trả (kích hoạt, giá trị) hoặc (kích hoạt, giá trị, chi tiết):
+        # "chi tiết" là chuỗi bổ sung, ví dụ tên các mã vượt ngưỡng.
+        triggered, value = result[0], result[1]
+        detail = result[2] if len(result) > 2 else ""
         if not triggered:
             return None
         return Alert(
             code=self.code,
             title=self.title,
-            message=self.message_template.format(value=value, threshold=self.threshold),
+            message=self.message_template.format(
+                value=value, threshold=self.threshold, detail=detail),
             severity=self.severity,
             value=float(value),
             threshold=float(self.threshold),
@@ -87,6 +92,20 @@ class AlertRule:
 # --------------------------------------------------------------------------
 # Bộ luật mặc định
 # --------------------------------------------------------------------------
+
+
+def _concentration_check(c: dict, limit: float) -> tuple[bool, float, str]:
+    """Kích hoạt khi có mã vượt trần tỷ trọng; chi tiết = tên các mã đó."""
+    value = float(c["max_weight"])
+    weights = c.get("weights") or {}
+    over = sorted(((k, w) for k, w in weights.items() if abs(w) > limit),
+                  key=lambda kv: -abs(kv[1]))
+    if over:
+        names = ", ".join(f"{k} ({abs(w):.1%})" for k, w in over)
+        detail = f"{'Mã' if len(over) == 1 else f'{len(over)} mã'} {names}"
+    else:
+        detail = f"Một mã chiếm {value:.1%} danh mục,"
+    return value > limit, value, detail
 
 
 def build_default_rules(
@@ -138,11 +157,11 @@ def build_default_rules(
         AlertRule(
             code="CONCENTRATION",
             title="Danh mục quá tập trung",
-            check=lambda c: (c["max_weight"] > concentration_limit, c["max_weight"]),
+            check=lambda c: _concentration_check(c, concentration_limit),
             threshold=concentration_limit,
             severity=Severity.WARNING,
             message_template=(
-                "Một mã chiếm {value:.1%} danh mục, vượt ngưỡng {threshold:.1%}. "
+                "{detail} vượt ngưỡng {threshold:.1%}. "
                 "Rủi ro riêng lẻ đang lấn át lợi ích đa dạng hoá."
             ),
         ),
@@ -219,12 +238,80 @@ def build_context(
         "vol_20d": float(recent.std(ddof=1) * np.sqrt(TRADING_DAYS)) if len(recent) > 5 else 0.0,
         "beta": beta,
         "max_weight": float(np.max(np.abs(weights.to_numpy()))) if len(weights) else 0.0,
+        "weights": {str(k): float(v) for k, v in pd.Series(weights).items()},
         "var_95": float(np.percentile(r.tail(252), 5)) if len(r) > 60 else 0.0,
         "avg_corr": float(np.mean(off)) if off.size else 0.0,
         "regime": regime,
         "regime_prev": regime_prev,
         "regime_confidence": regime_confidence,
     }
+
+
+def asset_risk_table(
+    asset_returns: pd.DataFrame,
+    weights: pd.Series,
+    benchmark_returns: pd.Series | None = None,
+    dd_limit: float = -0.15,
+    vol_limit: float = 0.30,
+    beta_limit: float = 1.30,
+    concentration_limit: float = 0.40,
+    var_limit: float = -0.03,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Rủi ro của TỪNG mã, đo trên cùng cửa sổ và ngưỡng với cảnh báo danh mục.
+
+    Trả về ``(bảng, cờ)``: ``cờ`` cùng hình dạng với bảng, ``True`` ở ô vượt
+    ngưỡng, để giao diện tô màu đúng ô gây rủi ro.
+    """
+    rets = asset_returns.dropna(how="all").fillna(0.0)
+    year = rets.tail(252)
+    w = pd.Series(weights, dtype=float).reindex(rets.columns).fillna(0.0)
+
+    cov = year.cov().to_numpy()
+    wv = w.to_numpy()
+    port_var = float(wv @ cov @ wv)
+    contrib = (wv * (cov @ wv) / port_var) if port_var > 0 else np.zeros_like(wv)
+
+    bench = None
+    if benchmark_returns is not None:
+        bench = pd.Series(benchmark_returns).reindex(year.index).dropna()
+
+    rows = []
+    for i, tk in enumerate(rets.columns):
+        r = year[tk]
+        beta = np.nan
+        if bench is not None and len(bench) > 60:
+            rr, bb = r.align(bench, join="inner")
+            vb = float(bb.var())
+            beta = float(rr.cov(bb) / vb) if vb > 0 else np.nan
+        recent = rets[tk].tail(20)
+        rows.append({
+            "Mã": str(tk),
+            "Tỷ trọng": float(w.iloc[i]),
+            "Góp vào rủi ro": float(contrib[i]),
+            "Sụt giảm tối đa (1 năm)": float(max_drawdown(r)),
+            "Biến động 20 phiên": float(recent.std(ddof=1) * np.sqrt(TRADING_DAYS))
+            if len(recent) > 5 else 0.0,
+            "Beta": beta,
+            "VaR 95%": float(np.percentile(r, 5)) if len(r) > 60 else np.nan,
+        })
+    table = pd.DataFrame(rows)
+
+    flags = pd.DataFrame(False, index=table.index, columns=table.columns)
+    flags["Tỷ trọng"] = table["Tỷ trọng"].abs() > concentration_limit
+    flags["Sụt giảm tối đa (1 năm)"] = table["Sụt giảm tối đa (1 năm)"] < dd_limit
+    flags["Biến động 20 phiên"] = table["Biến động 20 phiên"] > vol_limit
+    flags["Beta"] = table["Beta"] > beta_limit
+    flags["VaR 95%"] = table["VaR 95%"] < var_limit
+    labels = {"Tỷ trọng": "tỷ trọng", "Sụt giảm tối đa (1 năm)": "sụt giảm",
+              "Biến động 20 phiên": "biến động", "Beta": "beta", "VaR 95%": "VaR"}
+    table["Vượt ngưỡng"] = [
+        ", ".join(lbl for col, lbl in labels.items() if flags.at[i, col]) or "—"
+        for i in table.index
+    ]
+    flags["Vượt ngưỡng"] = table["Vượt ngưỡng"] != "—"
+
+    order = table.sort_values("Góp vào rủi ro", ascending=False).index
+    return table.loc[order].reset_index(drop=True), flags.loc[order].reset_index(drop=True)
 
 
 def run_checks(context: dict, rules: list[AlertRule] | None = None) -> list[Alert]:

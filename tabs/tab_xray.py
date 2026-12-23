@@ -38,19 +38,23 @@ def _load(tickers: tuple[str, ...], start: str) -> pd.DataFrame:
     return api.load_prices(list(tickers), start, None)
 
 
-def render(prices: pd.DataFrame | None = None) -> None:
+def render(prices: pd.DataFrame | None = None, tickers: list[str] | None = None,
+           start=None) -> None:
+    shared = tickers is not None
     st.header("Portfolio X-Ray và báo cáo")
     st.caption(
         "So sánh nhiều danh mục trên cùng bộ chỉ số, phân rã nguồn gốc rủi ro và "
         "lợi nhuận, rồi xuất thành báo cáo có mã tái lập."
     )
 
-    with st.sidebar:
-        st.markdown("### X-Ray")
-        raw = st.text_input("Danh mục mã", DEFAULT, key="xr_tk")
-        start = st.date_input("Từ ngày", pd.Timestamp("2018-01-01"), key="xr_start")
-
-    tickers = tuple(t.strip().upper() for t in raw.split(",") if t.strip())
+    if shared:
+        tickers = tuple(tickers)
+    else:
+        with st.sidebar:
+            st.markdown("### X-Ray")
+            raw = st.text_input("Danh mục mã", DEFAULT, key="xr_tk")
+            start = st.date_input("Từ ngày", pd.Timestamp("2018-01-01"), key="xr_start")
+        tickers = tuple(t.strip().upper() for t in raw.split(",") if t.strip())
     if len(tickers) < 3:
         st.warning("Cần ít nhất 3 mã để phân tích có ý nghĩa.")
         return
